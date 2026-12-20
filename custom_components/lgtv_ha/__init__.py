@@ -143,7 +143,13 @@ async def _health_loop(hass: HomeAssistant, entry: ConfigEntry) -> None:
         await asyncio.sleep(HEALTH_CHECK_INTERVAL)
         if hass.data.get(DOMAIN, {}).get(entry.entry_id) is None:
             return
-        await async_health_check(hass, entry.entry_id)
+        # Nothing may end this loop except unload: it is the only thing that
+        # reconnects after the TV's next power-on. (2026-12-19: an escaped
+        # CancelledError ended it silently and the TV stayed "off" in HA.)
+        try:
+            await async_health_check(hass, entry.entry_id)
+        except Exception:  # noqa: BLE001
+            _LOGGER.warning("LG TV health check failed; will retry", exc_info=True)
 
 
 def _get_mac_address(host: str) -> str | None:

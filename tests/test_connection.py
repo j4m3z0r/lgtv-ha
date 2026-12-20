@@ -212,11 +212,96 @@ async def test_health_check_healthy_noop():
     assert hass.data[DOMAIN][eid]["client"] is fresh
 
 
+class TornDownClient(ZombieClient):
+    """The TV dropped the socket while a request was in flight: bscpylgtv's
+    connect_handler teardown cancels every pending request future, so the
+    awaiting caller gets CancelledError (a BaseException, not an Exception)
+    even though nobody cancelled the caller's task. 2026-12-19: this escaped
+    async_is_alive and silently ended the 15 s health loop, so the TV was never
+    reconnected after the next power-on."""
+
+    async def get_power_state(self):
+        raise asyncio.CancelledError()
+
+    async def set_settings(self, category, payload):
+        raise asyncio.CancelledError()
+
+
+async def test_health_check_survives_cancelled_probe():
+    torn = TornDownClient()
+    built = []
+
+    async def make_client():
+        c = FreshClient()
+        built.append(c)
+        return c
+
+    hass, eid = _make_entry(make_client)
+    hass.data[DOMAIN][eid]["client"] = torn
+
+    healthy = await asyncio.wait_for(conn.async_health_check(hass, eid), timeout=5)
+    assert healthy is True, healthy
+    assert hass.data[DOMAIN][eid]["client"] is built[0], "fresh client must be swapped in"
+
+
+async def test_guarded_call_survives_cancelled_request():
+    torn = TornDownClient()
+    built = []
+
+    async def make_client():
+        c = FreshClient()
+        built.append(c)
+        return c
+
+    hass, eid = _make_entry(make_client)
+    hass.data[DOMAIN][eid]["client"] = torn
+
+    result = await asyncio.wait_for(
+        conn.async_guarded_call(
+            hass, eid, lambda client: client.set_settings("picture", {"backlight": 7})
+        ),
+        timeout=5,
+    )
+    assert result == {"returnValue": True}, result
+    assert built[0].written == ("picture", {"backlight": 7}), built[0].written
+
+
+async def test_real_cancellation_still_propagates():
+    """Unloading the entry cancels the health task; that must still stop it."""
+    started = asyncio.Event()
+
+    class SlowClient(FreshClient):
+        def is_connected(self):
+            return True
+
+        async def get_power_state(self):
+            started.set()
+            await asyncio.Event().wait()
+
+    async def make_client():
+        return FreshClient()
+
+    hass, eid = _make_entry(make_client)
+    hass.data[DOMAIN][eid]["client"] = SlowClient()
+
+    task = asyncio.create_task(conn.async_health_check(hass, eid))
+    await asyncio.wait_for(started.wait(), timeout=5)
+    task.cancel()
+    try:
+        await asyncio.wait_for(task, timeout=5)
+    except asyncio.CancelledError:
+        pass
+    assert task.cancelled(), "a genuine cancel of the caller must propagate"
+
+
 TESTS = [
     test_healthy_call_uses_current_client,
     test_guarded_call_recovers_from_zombie_without_awaiting_disconnect,
     test_health_check_recovers_zombie,
     test_health_check_healthy_noop,
+    test_health_check_survives_cancelled_probe,
+    test_guarded_call_survives_cancelled_request,
+    test_real_cancellation_still_propagates,
 ]
 
 
@@ -225,7 +310,7 @@ async def _run():
     for t in TESTS:
         try:
             await t()
-        except Exception as ex:  # noqa: BLE001
+        except BaseException as ex:  # noqa: BLE001 - CancelledError is a case under test
             failures += 1
             print(f"FAIL  {t.__name__}: {type(ex).__name__}: {ex}")
         else:

@@ -42,6 +42,24 @@ COMMAND_TIMEOUT = 8
 READ_TIMEOUT = 8
 
 
+def _cancelled_by_peer(ex: BaseException) -> bool:
+    """True for a CancelledError that did NOT come from cancelling our own task.
+
+    When the TV drops the socket, bscpylgtv's teardown cancels every pending
+    request future, so a caller awaiting a reply gets ``CancelledError`` even
+    though nobody cancelled the caller. That is just a failed request. Because
+    ``CancelledError`` is a ``BaseException``, an ``except Exception`` misses
+    it: on 2026-12-19 one escaped the health probe and silently ended the
+    health loop, so the TV was never reconnected after its next power-on. A
+    genuine cancel of our task (entry unload) shows as ``cancelling() > 0`` and
+    must still propagate.
+    """
+    if not isinstance(ex, asyncio.CancelledError):
+        return False
+    task = asyncio.current_task()
+    return task is None or task.cancelling() == 0
+
+
 async def async_is_alive(client) -> bool:
     """Return True only if the connection actually responds to a request."""
     if not client.is_connected():
@@ -51,6 +69,10 @@ async def async_is_alive(client) -> bool:
         return True
     except Exception:  # noqa: BLE001 - any failure means the link is not usable
         return False
+    except asyncio.CancelledError as ex:
+        if _cancelled_by_peer(ex):
+            return False
+        raise
 
 
 def release_client(client) -> None:
@@ -83,8 +105,10 @@ async def _async_force_reconnect(hass, entry_id) -> bool:
     data["client"] = client
     try:
         await asyncio.wait_for(client.connect(), timeout=RECONNECT_TIMEOUT)
-    except Exception as ex:  # noqa: BLE001
-        _LOGGER.debug("Reconnect failed: %s", ex)
+    except (Exception, asyncio.CancelledError) as ex:  # noqa: BLE001
+        if isinstance(ex, asyncio.CancelledError) and not _cancelled_by_peer(ex):
+            raise
+        _LOGGER.debug("Reconnect failed: %r", ex)
         return False
     return client.is_connected()
 
@@ -113,8 +137,10 @@ async def async_guarded_call(hass, entry_id, factory):
     data = hass.data[DOMAIN][entry_id]
     try:
         return await asyncio.wait_for(factory(data["client"]), timeout=COMMAND_TIMEOUT)
-    except Exception as ex:  # noqa: BLE001 - timeout, or a stale/closed connection
-        _LOGGER.debug("Command failed (%s); reconnecting and retrying", ex)
+    except (Exception, asyncio.CancelledError) as ex:  # noqa: BLE001 - timeout, stale/closed connection, or a request torn down with the socket
+        if isinstance(ex, asyncio.CancelledError) and not _cancelled_by_peer(ex):
+            raise
+        _LOGGER.debug("Command failed (%r); reconnecting and retrying", ex)
         async with data["lock"]:
             # Another task may have already reconnected while we waited.
             if not await async_is_alive(data["client"]):

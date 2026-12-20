@@ -9,7 +9,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from .connection import READ_TIMEOUT, async_guarded_call
+from .connection import READ_TIMEOUT, _cancelled_by_peer, async_guarded_call
 from .const import PICTURE_NUMBERS
 from .entity import LGTVEntity
 
@@ -64,7 +64,9 @@ class LGTVPictureNumber(LGTVEntity, NumberEntity):
             val = settings.get(self._key)
             if val is not None:
                 self._value = int(val)
-        except Exception as ex:  # noqa: BLE001
+        except (Exception, asyncio.CancelledError) as ex:  # noqa: BLE001
+            if isinstance(ex, asyncio.CancelledError) and not _cancelled_by_peer(ex):
+                raise
             _LOGGER.debug("Could not read picture setting %s: %s", self._key, ex)
 
     async def async_set_native_value(self, value: float) -> None:

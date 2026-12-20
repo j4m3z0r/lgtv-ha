@@ -9,7 +9,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from .connection import READ_TIMEOUT, async_guarded_call
+from .connection import READ_TIMEOUT, _cancelled_by_peer, async_guarded_call
 from .const import PICTURE_MODES
 from .entity import LGTVEntity
 
@@ -52,7 +52,9 @@ class LGTVPictureMode(LGTVEntity, SelectEntity):
             mode = settings.get("pictureMode")
             if mode is not None:
                 self._picture_mode = mode
-        except Exception as ex:  # noqa: BLE001
+        except (Exception, asyncio.CancelledError) as ex:  # noqa: BLE001
+            if isinstance(ex, asyncio.CancelledError) and not _cancelled_by_peer(ex):
+                raise
             _LOGGER.debug("Could not read pictureMode: %s", ex)
 
     async def async_select_option(self, option: str) -> None:
